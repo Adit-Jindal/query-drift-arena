@@ -33,7 +33,7 @@ reading it (especially `harness/leaderboard.py` and
 `harness/noise_injection.py`) is worth your time.
 
 ## Repo map
-
+gti remote 
 ```
 submission/
   feedback.py          <- YOUR CODE GOES HERE (the required entrypoint)

@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 runs/
-data/full/
+data/
 .DS_Store
 *.egg-info/
+venv/
+assignment2.pdf
