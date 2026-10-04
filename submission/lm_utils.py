@@ -50,7 +50,6 @@ _STOPWORDS = {
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _COMPOUND_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+")
-_TOKENIZER: Optional[Tokenizer] = None
 MIN_RAW_LENGTH = 5
 MIN_STOPWORD_FRAC = 0.3
 
