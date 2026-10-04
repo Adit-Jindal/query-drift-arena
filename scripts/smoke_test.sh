@@ -15,12 +15,12 @@ echo "== Leaderboard scoring unit tests =="
 pytest tests/test_leaderboard.py -v
 
 echo
-echo "== Full harness run on the toy set =="
+echo "== Full harness run on the full set =="
 python -m harness.run_harness \
-  --corpus data/toy/corpus.jsonl \
-  --queries data/toy/queries_dev.tsv \
-  --qrels data/toy/qrels_dev.txt \
-  --candidates data/toy/candidates_dev.jsonl \
+  --corpus data/full/corpus.jsonl \
+  --queries data/full/queries_dev.tsv \
+  --qrels data/full/qrels_dev.txt \
+  --candidates data/full/candidates_dev.jsonl \
   --run-out runs/dev_run.trec \
   --report-out runs/dev_report.json
 

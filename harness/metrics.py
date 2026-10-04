@@ -106,6 +106,7 @@ def average_precision(ranked_doc_ids: List[str], qrels_for_q: Dict[str, int]) ->
     n_relevant = sum(1 for rel in qrels_for_q.values() if rel > 0)
     if n_relevant == 0:
         return 0.0
+    # denom = min(n_relevant, len(ranked_doc_ids))
     hits = 0
     precision_sum = 0.0
     for i, doc_id in enumerate(ranked_doc_ids, start=1):

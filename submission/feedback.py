@@ -66,6 +66,8 @@ from submission.lm_utils import CollectionStats, dirichlet_smoothed_log_prob, je
 SMOOTHING_METHOD = "dirichlet"   # "dirichlet" or "jm"
 DIRICHLET_MU = 1500.0
 JM_LAMBDA = 0.3
+MU_SCALE = 4.0
+_MU = None
 _TOKENIZER: Optional[Tokenizer] = None
 
 
@@ -102,15 +104,17 @@ def _ql_rerank(query, doc_ids, k, stats):
 def prepare(corpus_path: str) -> None:
     """Load the corpus and build collection-wide statistics. Called once,
     before any score_candidates()/relevance_model_feedback() calls."""
-    global _STATS, _TOKENIZER
+    global _STATS, _TOKENIZER, _MU
     _TOKENIZER = Tokenizer()
     corpus = load_corpus(corpus_path)
     _STATS = CollectionStats.from_corpus(corpus)
+    _MU = MU_SCALE * _STATS.collection_length / len(_STATS.doc_ids)
 
 def score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> List[Tuple[str, float]]:
     """Return up to k (doc_id, score) pairs from `candidate_doc_ids`,
     best first, under a Dirichlet-smoothed unigram query-likelihood model
     (Section 3.1)."""
+    global SMOOTHING_METHOD
     SMOOTHING_METHOD = choose_smoothing(query)
     if _STATS is None:
         raise RuntimeError(
