@@ -58,12 +58,16 @@ import os
 from typing import Dict, List, Optional, Tuple
 
 from submission.corpus_utils import load_corpus
-from submission.lm_utils import CollectionStats, dirichlet_smoothed_log_prob, tokenize
+from submission.lm_utils import CollectionStats, dirichlet_smoothed_log_prob, jelinek_mercer_smoothed_log_prob, Tokenizer, choose_smoothing
 
 # TODO(you): tune this. mu is the Dirichlet smoothing parameter (Section
 # 3.1) -- larger values smooth more aggressively toward the collection
 # model. There is no single "correct" value; it is a real design choice.
+SMOOTHING_METHOD = "dirichlet"   # "dirichlet" or "jm"
 DIRICHLET_MU = 1500.0
+JM_LAMBDA = 0.3
+_TOKENIZER: Optional[Tokenizer] = None
+
 
 # ---------------------------------------------------------------------------
 # Module-level state. prepare() populates this; both retrieval functions
@@ -73,19 +77,41 @@ DIRICHLET_MU = 1500.0
 # ---------------------------------------------------------------------------
 _STATS: Optional[CollectionStats] = None
 
+def _smoothed_log_prob(term_count, doc_length, p_collection):
+    if SMOOTHING_METHOD == "jm":
+        return jelinek_mercer_smoothed_log_prob(term_count, doc_length, p_collection, JM_LAMBDA)
+    return dirichlet_smoothed_log_prob(term_count, doc_length, p_collection, DIRICHLET_MU)
+
+def _ql_log_score(query_terms, doc_id, stats):
+    """The one place 'how well does this doc match this query' gets computed."""
+    doc_length = stats.doc_lengths.get(doc_id, 0)
+    term_counts = stats.doc_term_counts(doc_id)
+    return sum(
+        _smoothed_log_prob(term_counts.get(t, 0), doc_length, stats.collection_prob(t))
+        for t in query_terms
+    )
+
+def _ql_rerank(query, doc_ids, k, stats):
+    query_terms = _TOKENIZER.tokenize(query)
+    if not query_terms:
+        return []
+    scored = [(d, _ql_log_score(query_terms, d, stats)) for d in doc_ids]
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+    return scored[:k]
 
 def prepare(corpus_path: str) -> None:
     """Load the corpus and build collection-wide statistics. Called once,
     before any score_candidates()/relevance_model_feedback() calls."""
-    global _STATS
+    global _STATS, _TOKENIZER
+    _TOKENIZER = Tokenizer()
     corpus = load_corpus(corpus_path)
     _STATS = CollectionStats.from_corpus(corpus)
-
 
 def score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> List[Tuple[str, float]]:
     """Return up to k (doc_id, score) pairs from `candidate_doc_ids`,
     best first, under a Dirichlet-smoothed unigram query-likelihood model
     (Section 3.1)."""
+    SMOOTHING_METHOD = choose_smoothing(query)
     if _STATS is None:
         raise RuntimeError(
             "score_candidates() called before prepare(); the harness "
@@ -93,7 +119,6 @@ def score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> L
             "calls. If you're testing manually, do the same."
         )
     return _ql_rerank(query, candidate_doc_ids, k, _STATS)
-
 
 def relevance_model_feedback(
     query: str,
@@ -121,29 +146,3 @@ def relevance_model_feedback(
     # The trivial baseline below ignores pseudo_relevant_doc_ids entirely
     # and just reranks candidate_doc_ids with plain query-likelihood.
     return _ql_rerank(query, candidate_doc_ids, k, _STATS)
-
-
-# ---------------------------------------------------------------------------
-# Trivial reference baseline internals -- DO NOT submit this as your final
-# entry. A real Dirichlet-smoothed QL reranker (not a stub), so it is a
-# legitimate Track A entry on its own; only the feedback layer is a no-op.
-# ---------------------------------------------------------------------------
-def _ql_rerank(query: str, doc_ids: List[str], k: int, stats: CollectionStats) -> List[Tuple[str, float]]:
-    query_terms = tokenize(query)
-    if not query_terms:
-        return []
-
-    scores: Dict[str, float] = {}
-    for doc_id in doc_ids:
-        doc_length = stats.doc_lengths.get(doc_id, 0)
-        term_counts = stats.doc_term_counts(doc_id)
-        log_prob = 0.0
-        for term in query_terms:
-            p_collection = stats.collection_prob(term)
-            log_prob += dirichlet_smoothed_log_prob(
-                term_counts.get(term, 0), doc_length, p_collection, DIRICHLET_MU
-            )
-        scores[doc_id] = log_prob
-
-    ranked = sorted(scores.items(), key=lambda pair: pair[1], reverse=True)
-    return ranked[:k]
