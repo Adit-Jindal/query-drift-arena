@@ -7,3 +7,5 @@ data/
 *.egg-info/
 venv/
 assignment2.pdf
+*.zip
+analysis/

@@ -83,3 +83,4 @@ tests/          the exact tests CI runs on every push
 - An optional bonus track (`submission/adversarial_set.json`) that is
   genuinely head-to-head against the rest of the class, not just a shared
   leaderboard climb.
+- The scoreboard is live at 'http://asterix.cse.iitd.ac.in:8080' to be entered into with the passcode LTow8vfD.
