@@ -42,14 +42,14 @@ MU_SCALE = 4.0
 JM_LAMBDA = 0.3
 
 # --- Tracks B / C: relevance-model feedback --------------------------------
-RM_MU_SCALE = 1.0    # Dirichlet mu of the document models used to ESTIMATE the
+RM_MU_SCALE = 4.0    # Dirichlet mu of the document models used to ESTIMATE the
                      # relevance model, as a multiple of average doc length
 RM_CONFIG = RMConfig(
     variant="rm3",       # "rm1" | "rm2" | "rm3"
     rm3_base="rm1",      # estimator RM3 interpolates
     lam=0.5,             # weight on the original query (1 = no feedback)
     n_terms=30,          # expansion terms kept
-    gamma=1.0,           # RM1 document-weight sharpness
+    gamma=0.1,           # RM1 document-weight sharpness
     max_docs=None,       # optional cap on seed docs used
     select="prob",       # truncation criterion
 )

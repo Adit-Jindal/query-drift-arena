@@ -1,5 +1,5 @@
 """
-submission/rm.py -- relevance models for pseudo-relevance feedback:
+submission/rm_utils.py -- relevance models for pseudo-relevance feedback:
 RM1, RM2 and RM3, plus cross-entropy reranking. Pure Python, stdlib only.
 
 Layout (top to bottom)
@@ -109,6 +109,8 @@ class RMConfig:
     z_lo: float = 0.0                # adaptive: coherence z at/below which the seed counts as incoherent
     z_hi: float = 3.0                # adaptive: coherence z at/above which the seed counts as coherent
     n_null: int = 40                 # adaptive: random pool subsets used for the null distribution
+    anchor_m: int = 3                # anchor weighting (RM1 base): size of the best-matching anchor set
+    anchor_sharp: float = 0.0        # anchor weighting exponent; 0 = off
 
     def __post_init__(self):
         if self.variant not in VARIANTS:
@@ -133,6 +135,8 @@ class RMConfig:
             raise ValueError("need z_hi > z_lo")
         if self.n_null < 5:
             raise ValueError("n_null must be >= 5")
+        if self.anchor_m < 1 or self.anchor_sharp < 0:
+            raise ValueError("need anchor_m >= 1 and anchor_sharp >= 0")
         if self.select not in _SELECTIONS:
             raise ValueError(f"select must be one of {_SELECTIONS}, got {self.select!r}")
 
@@ -195,23 +199,44 @@ def _select_docs(query_terms, seed_ids, stats, mu, max_docs) -> Dict[str, float]
 # ----------------------------------------------------------------------------
 # 2. P(D | Q)
 # ----------------------------------------------------------------------------
-def doc_posteriors(query_terms, seed_ids, stats, mu, gamma=1.0, max_docs=None) -> Dist:
+def doc_posteriors(query_terms, seed_ids, stats, mu, gamma=1.0, max_docs=None,
+                   anchor_m=3, anchor_sharp=0.0) -> Dist:
     """P(D | Q) proportional to P(Q | D)^gamma over the seed documents,
-    normalised to sum to 1 (softmax in log space for stability)."""
+    normalised to sum to 1 (softmax in log space for stability).
+
+    Anchor weighting (anchor_sharp > 0; 0 = textbook): the `anchor_m` seed docs
+    that best match the query form an anchor set; every seed doc's weight is
+    multiplied by (mean cosine similarity to the anchor docs) ** anchor_sharp,
+    so documents far from the best-matching ones count for less. Soft weights,
+    nothing is discarded."""
     scores = _select_docs(query_terms, seed_ids, stats, mu, max_docs)
     if not scores:
         return {}
-    top = max(gamma * s for s in scores.values())
-    return _normalize({d: math.exp(gamma * s - top) for d, s in scores.items()})
+    logw = {d: gamma * s for d, s in scores.items()}
+    if anchor_sharp > 0 and len(scores) >= 3:
+        order = sorted(scores, key=lambda d: -scores[d])
+        anchor = order[: min(anchor_m, len(order))]
+        for d in scores:
+            others = [a for a in anchor if a != d]
+            sim = sum(_cosine(d, a, stats) for a in others) / len(others) if others else 1.0
+            logw[d] += anchor_sharp * math.log(max(sim, 1e-3))
+    top = max(logw.values())
+    return _normalize({d: math.exp(v - top) for d, v in logw.items()})
+
+
+def effective_seed_size(post: Dist) -> float:
+    """1 / sum_D P(D|Q)^2: how many seed documents effectively shape the model."""
+    return 1.0 / sum(p * p for p in post.values()) if post else 0.0
 
 
 # ----------------------------------------------------------------------------
 # 3. RM1
 # ----------------------------------------------------------------------------
-def estimate_rm1(query_terms, seed_ids, stats, mu, gamma=1.0, max_docs=None) -> Dist:
+def estimate_rm1(query_terms, seed_ids, stats, mu, gamma=1.0, max_docs=None,
+                 anchor_m=3, anchor_sharp=0.0) -> Dist:
     """P(w | R) = sum_D P(w | D) P(D | Q), over the vocabulary of the seed
     documents (plus the query terms)."""
-    post = doc_posteriors(query_terms, seed_ids, stats, mu, gamma, max_docs)
+    post = doc_posteriors(query_terms, seed_ids, stats, mu, gamma, max_docs, anchor_m, anchor_sharp)
     if not post:
         return {}
     models = _doc_models(post, stats)
@@ -461,7 +486,8 @@ def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
 
     estimator = cfg.rm3_base if cfg.variant == "rm3" else cfg.variant
     if estimator == "rm1":
-        rm = estimate_rm1(query_terms, seed_ids, stats, mu, cfg.gamma, cfg.max_docs)
+        rm = estimate_rm1(query_terms, seed_ids, stats, mu, cfg.gamma, cfg.max_docs,
+                          cfg.anchor_m, cfg.anchor_sharp)
     else:
         rm = estimate_rm2(query_terms, seed_ids, stats, mu, cfg.max_docs)
     if bg > 0 and pool_ids:
