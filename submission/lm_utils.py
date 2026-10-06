@@ -240,14 +240,6 @@ class Tokenizer:
 
         return tokens + extra
 
-    
-# def tokenize(text: str) -> List[str]:
-#     """Lowercase, alphanumeric-token tokeniser. Deliberately simple (no
-#     stemming, no stopword removal) -- add either yourself if you want them;
-#     just apply the same tokenize() consistently to documents and queries."""
-#     return _TOKEN_RE.findall(text.lower())
-
-
 class CollectionStats:
     """Collection-wide unigram statistics, plus on-demand per-document
     term counts for whichever documents you actually look up (typically:

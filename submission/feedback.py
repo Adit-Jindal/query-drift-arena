@@ -13,7 +13,7 @@ Layout
     2. module state    -- filled in by prepare()
     3. shared helpers  -- candidate-pool cleaning, smoothed log-probabilities
     4. Track A         -- unigram query-likelihood reranker
-    5. Tracks B / C    -- relevance-model feedback (RM1 / RM2 / RM3 live in rm_utils.py)
+    5. Tracks B / C    -- relevance-model feedback (RM1 / RM2 / RM3 live in rm.py)
 
 Both retrieval functions return only ids from `candidate_doc_ids`, each at most
 once, best first. relevance_model_feedback() depends only on its arguments: it
@@ -42,13 +42,12 @@ MU_SCALE = 4.0
 JM_LAMBDA = 0.3
 
 # --- Tracks B / C: relevance-model feedback --------------------------------
-# Placeholder values -- NOT tuned yet (next step: a sweep over noise levels).
 RM_MU_SCALE = 1.0    # Dirichlet mu of the document models used to ESTIMATE the
                      # relevance model, as a multiple of average doc length
 RM_CONFIG = RMConfig(
     variant="rm3",       # "rm1" | "rm2" | "rm3"
     rm3_base="rm1",      # estimator RM3 interpolates
-    lam=0.7,             # weight on the original query (1 = no feedback)
+    lam=0.5,             # weight on the original query (1 = no feedback)
     n_terms=30,          # expansion terms kept
     gamma=1.0,           # RM1 document-weight sharpness
     max_docs=None,       # optional cap on seed docs used
@@ -150,7 +149,7 @@ def _rm_rerank(
     if not seed:
         return _ql_rerank(query, pool, k)  # nothing to learn from: plain query likelihood
 
-    model = build_model(terms, seed, _STATS, _RM_MU if rm_mu is None else rm_mu, cfg)
+    model = build_model(terms, seed, _STATS, _RM_MU if rm_mu is None else rm_mu, cfg, pool_ids=pool)
 
     method = choose_smoothing(query)  # same smoothing score_candidates() uses for this query
 

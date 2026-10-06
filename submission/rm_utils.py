@@ -9,6 +9,8 @@ Layout (top to bottom)
     3. RM1                 -- i.i.d. sampling
     4. RM2                 -- conditional sampling
     5. term truncation     -- keep the strongest expansion terms
+    5b. pool background    -- optional: subtract the candidate pool's own term distribution
+    5c. seed coherence     -- optional: adapt lam / bg_weight to how self-consistent the seed is
     6. RM3                 -- interpolate a relevance model with the query model
     7. build_model()       -- single entry point: dispatches on cfg.variant
     8. rank_by_cross_entropy()
@@ -43,6 +45,29 @@ Notation (Lavrenko & Croft 2001)
         cfg.n_terms terms; P(w | Q) is the maximum-likelihood query model.
         lam = 1 ignores the seed entirely; lam = 0 is the pure relevance model.
 
+    Pool-background subtraction (optional; cfg.bg_weight = pi > 0; pi = 0 is the textbook model)
+        Only the candidate pool is ever reranked, so a term spread evenly over the
+        whole pool cannot separate its documents. If some seed documents are noise
+        drawn from the pool, the seed's term distribution is roughly a mixture
+            P(w | R) ~ (1 - f) * theta_relevant(w) + f * P_pool(w),
+        where P_pool(w) is the average document model over the pool (same Dirichlet
+        smoothing as the seed documents). Subtracting pi * P_pool(w), flooring at 0,
+        and renormalising removes that component. Terms absent from every pool
+        document are dropped (they cannot change the ranking).
+
+    Seed-coherence adaptation (optional; cfg.adaptive = True)
+        Real feedback documents resemble each other; noise documents drawn from the
+        pool resemble them less. seed_coherence() measures the mean pairwise cosine
+        similarity of the seed documents (tf * surprisal vectors) and standardises it
+        against the same statistic for random same-size subsets of the candidate pool
+        (a null distribution that needs no outside calibration):  z = (C - mu0) / sd0.
+        With s = clip((z - z_lo) / (z_hi - z_lo), 0, 1)  (s = 1: coherent seed):
+            lam_eff = lam_hi - (lam_hi - lam_lo) * s    coherent -> trust feedback more
+            pi_eff  = bg_max * (1 - s)                  incoherent -> subtract more pool background
+        This is a SET-level statistic that only modulates how much feedback is trusted;
+        it never discards individual seed documents. If z cannot be computed (seed of
+        fewer than 2 documents, tiny pool) the static cfg.lam / cfg.bg_weight are used.
+
     Ranking
         score(D) = sum_w P_model(w) * log P(w | D)
         (= -cross-entropy = -KL(P_model || P(.|D)) up to a constant across
@@ -50,6 +75,8 @@ Notation (Lavrenko & Croft 2001)
         factor, so it reproduces score_candidates()'s ordering.
 """
 import math
+import random
+import zlib
 from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -74,6 +101,14 @@ class RMConfig:
     gamma: float = 1.0               # RM1 only: document-weight sharpness (1 = textbook RM1)
     max_docs: Optional[int] = None   # cap on seed docs that shape the model; None = all
     select: str = "prob"             # truncation criterion: "prob" or "kl"
+    bg_weight: float = 0.0           # pool-background subtraction strength pi in [0, 1); 0 = off
+    adaptive: bool = False           # drive lam / bg_weight from seed coherence (see seed_coherence)
+    lam_lo: float = 0.3              # adaptive: lam for a fully coherent seed (strong feedback)
+    lam_hi: float = 0.8              # adaptive: lam for a seed no more coherent than random pool docs
+    bg_max: float = 0.0              # adaptive: pool-background weight for an incoherent seed
+    z_lo: float = 0.0                # adaptive: coherence z at/below which the seed counts as incoherent
+    z_hi: float = 3.0                # adaptive: coherence z at/above which the seed counts as coherent
+    n_null: int = 40                 # adaptive: random pool subsets used for the null distribution
 
     def __post_init__(self):
         if self.variant not in VARIANTS:
@@ -88,6 +123,16 @@ class RMConfig:
             raise ValueError("gamma must be >= 0")
         if self.max_docs is not None and self.max_docs < 1:
             raise ValueError("max_docs must be None or >= 1")
+        if not 0.0 <= self.bg_weight < 1.0:
+            raise ValueError(f"bg_weight must be in [0, 1), got {self.bg_weight!r}")
+        if not (0.0 <= self.lam_lo <= self.lam_hi <= 1.0):
+            raise ValueError("need 0 <= lam_lo <= lam_hi <= 1")
+        if not 0.0 <= self.bg_max < 1.0:
+            raise ValueError(f"bg_max must be in [0, 1), got {self.bg_max!r}")
+        if not self.z_hi > self.z_lo:
+            raise ValueError("need z_hi > z_lo")
+        if self.n_null < 5:
+            raise ValueError("n_null must be >= 5")
         if self.select not in _SELECTIONS:
             raise ValueError(f"select must be one of {_SELECTIONS}, got {self.select!r}")
 
@@ -253,6 +298,121 @@ def top_terms(dist: Dist, n_terms: Optional[int], stats=None, select: str = "pro
 
 
 # ----------------------------------------------------------------------------
+# 5b. Pool background
+# ----------------------------------------------------------------------------
+def pool_background(pool_ids: Sequence[str], stats, mu: float):
+    """Sufficient statistics of the average Dirichlet document model over the
+    pool:   P_pool(w) = (part.get(w, 0) + coef * P(w|C)) / n
+    with part[w] = sum_D c(w, D) / (|D| + mu),  coef = mu * sum_D 1 / (|D| + mu).
+    One pass over the pool's tokens; returns (part, coef, n)."""
+    pool = [d for d in dict.fromkeys(pool_ids) if d in stats.doc_lengths]
+    part: Dict[str, float] = {}
+    inv = 0.0
+    for d in pool:
+        denom = stats.doc_lengths[d] + mu
+        if denom <= 0:
+            continue
+        inv += 1.0 / denom
+        for w, c in stats.doc_term_counts(d).items():
+            part[w] = part.get(w, 0.0) + c / denom
+    return part, mu * inv, len(pool)
+
+
+def subtract_background(rm: Dist, bg, stats, weight: float) -> Dist:
+    """P'(w) proportional to max(0, P(w|R) - weight * P_pool(w)), over terms that
+    occur in at least one pool document; renormalised ({} if nothing survives)."""
+    part, coef, n = bg
+    if n == 0 or weight <= 0:
+        return rm
+    out: Dist = {}
+    for w, p in rm.items():
+        if part.get(w, 0.0) <= 0:
+            continue
+        v = p - weight * (part[w] + coef * stats.collection_prob(w)) / n
+        if v > 0:
+            out[w] = v
+    return _normalize(out)
+
+
+# ----------------------------------------------------------------------------
+# 5c. Seed coherence
+# ----------------------------------------------------------------------------
+def _stats_cache(stats) -> dict:
+    """Per-stats cache of document vectors and pairwise cosines (reused across
+    calls that share documents, e.g. every call for one query's pool)."""
+    try:
+        return stats.__dict__.setdefault("_rm_coh_cache", {"vec": {}, "cos": {}})
+    except AttributeError:  # stats object without a __dict__: no caching
+        return {"vec": {}, "cos": {}}
+
+
+def _doc_vector(doc_id: str, stats) -> Dict[str, float]:
+    """L2-normalised (1 + ln tf) * (-ln P(t|C)) vector: frequent terms in the
+    collection count for little, rare ones for a lot."""
+    cache = _stats_cache(stats)["vec"]
+    v = cache.get(doc_id)
+    if v is None:
+        raw = {}
+        for t, c in stats.doc_term_counts(doc_id).items():
+            pc = stats.collection_prob(t)
+            if c > 0 and pc > 0:
+                raw[t] = (1.0 + math.log(c)) * (-math.log(pc))
+        norm = math.sqrt(sum(x * x for x in raw.values()))
+        v = {t: x / norm for t, x in raw.items()} if norm > 0 else {}
+        cache[doc_id] = v
+    return v
+
+
+def _cosine(a: str, b: str, stats) -> float:
+    cache = _stats_cache(stats)["cos"]
+    key = (a, b) if a <= b else (b, a)
+    c = cache.get(key)
+    if c is None:
+        u, v = _doc_vector(a, stats), _doc_vector(b, stats)
+        if len(u) > len(v):
+            u, v = v, u
+        c = sum(x * v.get(t, 0.0) for t, x in u.items())
+        cache[key] = c
+    return c
+
+
+def mean_pairwise_cosine(doc_ids: Sequence[str], stats) -> float:
+    n = len(doc_ids)
+    if n < 2:
+        return 0.0
+    tot = sum(_cosine(doc_ids[i], doc_ids[j], stats) for i in range(n) for j in range(i + 1, n))
+    return tot / (n * (n - 1) / 2)
+
+
+def seed_coherence(seed_ids: Sequence[str], pool_ids: Sequence[str], stats, n_null: int = 40):
+    """(C, mu0, sd0, z): C = mean pairwise cosine of the seed documents; mu0 and
+    sd0 = mean and standard deviation of the same statistic over `n_null` random
+    subsets of the candidate pool with the seed's size; z = (C - mu0) / sd0.
+    The subsets are drawn with a generator seeded from the pool's ids, so the
+    result depends only on the arguments. Returns None when it cannot be
+    computed (fewer than 2 seed docs, pool too small, degenerate null)."""
+    seed = [d for d in dict.fromkeys(seed_ids) if d in stats.doc_lengths]
+    pool = [d for d in dict.fromkeys(pool_ids) if d in stats.doc_lengths]
+    k = len(seed)
+    if k < 2 or len(pool) < k + 2:
+        return None
+    rng = random.Random(zlib.crc32("|".join(sorted(pool)).encode("utf-8")) + k)
+    null = [mean_pairwise_cosine(rng.sample(pool, k), stats) for _ in range(n_null)]
+    mu0 = sum(null) / len(null)
+    sd0 = math.sqrt(sum((x - mu0) ** 2 for x in null) / len(null))
+    if sd0 < 1e-9:
+        return None
+    c = mean_pairwise_cosine(seed, stats)
+    return c, mu0, sd0, (c - mu0) / sd0
+
+
+def adaptive_params(z: float, cfg: "RMConfig"):
+    """(lam_eff, bg_eff, s) for a coherence z-score; s in [0, 1], 1 = coherent."""
+    s = min(1.0, max(0.0, (z - cfg.z_lo) / (cfg.z_hi - cfg.z_lo)))
+    return cfg.lam_hi - (cfg.lam_hi - cfg.lam_lo) * s, cfg.bg_max * (1.0 - s), s
+
+
+# ----------------------------------------------------------------------------
 # 6. RM3
 # ----------------------------------------------------------------------------
 def query_model(query_terms) -> Dist:
@@ -275,19 +435,28 @@ def interpolate_with_query_model(rm: Dist, qmodel: Dist, lam: float) -> Dist:
 # ----------------------------------------------------------------------------
 # 7. Entry point
 # ----------------------------------------------------------------------------
-def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig) -> Dist:
+def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
+                pool_ids: Optional[Sequence[str]] = None) -> Dist:
     """The expanded query model for one query, as selected by cfg.variant:
 
         "rm1" / "rm2"  pure relevance model, truncated to cfg.n_terms
         "rm3"          cfg.rm3_base's relevance model, truncated, interpolated
                        with the query model using cfg.lam
 
+    pool_ids: the candidate pool; only used when cfg.bg_weight > 0 (pool-background
+    subtraction, see the module docstring).
+
     Falls back to the plain query model when the seed yields no model, so a
     degenerate seed degrades to ordinary query likelihood instead of failing."""
     qm = query_model(query_terms)
     if not qm:
         return {}
-    if cfg.variant == "rm3" and cfg.lam >= 1.0:
+    lam, bg = cfg.lam, cfg.bg_weight
+    if cfg.adaptive and pool_ids:
+        coh = seed_coherence(seed_ids, pool_ids, stats, cfg.n_null)
+        if coh is not None:
+            lam, bg, _ = adaptive_params(coh[3], cfg)
+    if cfg.variant == "rm3" and lam >= 1.0:
         return qm  # lam = 1: feedback switched off
 
     estimator = cfg.rm3_base if cfg.variant == "rm3" else cfg.variant
@@ -295,11 +464,13 @@ def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig) -> Dist:
         rm = estimate_rm1(query_terms, seed_ids, stats, mu, cfg.gamma, cfg.max_docs)
     else:
         rm = estimate_rm2(query_terms, seed_ids, stats, mu, cfg.max_docs)
+    if bg > 0 and pool_ids:
+        rm = subtract_background(rm, pool_background(pool_ids, stats, mu), stats, bg)
     rm = top_terms(rm, cfg.n_terms, stats, cfg.select)
     if not rm:
         return qm
     if cfg.variant == "rm3":
-        return interpolate_with_query_model(rm, qm, cfg.lam)
+        return interpolate_with_query_model(rm, qm, lam)
     return rm
 
 
