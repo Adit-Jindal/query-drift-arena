@@ -51,7 +51,7 @@ _STOPWORDS = {
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _COMPOUND_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)+")
 MIN_RAW_LENGTH = 5
-MIN_STOPWORD_FRAC = 0.3
+MIN_STOPWORD_FRAC = 0.4
 
 
 def _raw_tokens(query: str) -> List[str]:
