@@ -57,18 +57,17 @@ class TestContract(unittest.TestCase):
         for q, text, pool in self.items:
             self.assertEqual(first[q], fb.relevance_model_feedback(text, pool[-3:], pool, 10))
 
-    def test_lam_one_matches_score_candidates(self):
-        cfg = RMConfig(variant="rm3", lam=1.0)
+    def test_feedback_off_is_exactly_track_a(self):
+        """Ids AND scores identical to score_candidates() whenever feedback does not apply."""
+        off_cfg = RMConfig(variant="rm3", lam=1.0)
         for _q, text, pool in self.items:
-            want = [d for d, _ in fb.score_candidates(text, pool, 10)]
-            got = [d for d, _ in fb._rm_rerank(text, self.seed_for(text, pool), pool, 10, cfg)]
-            self.assertEqual(got, want)
-
-    def test_empty_seed_falls_back_to_score_candidates(self):
-        for _q, text, pool in self.items:
-            want = [d for d, _ in fb.score_candidates(text, pool, 10)]
-            got = [d for d, _ in fb.relevance_model_feedback(text, [], pool, 10)]
-            self.assertEqual(got, want)
+            want = fb.score_candidates(text, pool, 10)
+            seed = self.seed_for(text, pool)
+            self.assertEqual(fb._rm_rerank(text, seed, pool, 10, off_cfg), want)          # lam = 1
+            self.assertEqual(fb.relevance_model_feedback(text, [], pool, 10), want)       # empty seed
+            self.assertEqual(fb.relevance_model_feedback(text, ["no-such-doc"], pool, 10), want)  # unusable seed
+            full = fb.score_candidates(text, pool, len(pool))
+            self.assertEqual(fb._rm_rerank(text, seed, pool, len(pool), off_cfg), full)
 
     def test_seed_actually_matters(self):
         cfg = RMConfig(variant="rm3", lam=0.2, n_terms=30)

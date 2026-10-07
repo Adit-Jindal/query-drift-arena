@@ -460,8 +460,8 @@ def interpolate_with_query_model(rm: Dist, qmodel: Dist, lam: float) -> Dist:
 # ----------------------------------------------------------------------------
 # 7. Entry point
 # ----------------------------------------------------------------------------
-def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
-                pool_ids: Optional[Sequence[str]] = None) -> Dist:
+def _build(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
+                pool_ids: Optional[Sequence[str]] = None) -> Tuple[Dist, bool]:
     """The expanded query model for one query, as selected by cfg.variant:
 
         "rm1" / "rm2"  pure relevance model, truncated to cfg.n_terms
@@ -475,14 +475,14 @@ def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
     degenerate seed degrades to ordinary query likelihood instead of failing."""
     qm = query_model(query_terms)
     if not qm:
-        return {}
+        return {}, False
     lam, bg = cfg.lam, cfg.bg_weight
     if cfg.adaptive and pool_ids:
         coh = seed_coherence(seed_ids, pool_ids, stats, cfg.n_null)
         if coh is not None:
             lam, bg, _ = adaptive_params(coh[3], cfg)
     if cfg.variant == "rm3" and lam >= 1.0:
-        return qm  # lam = 1: feedback switched off
+        return qm, False  # lam = 1: feedback switched off
 
     estimator = cfg.rm3_base if cfg.variant == "rm3" else cfg.variant
     if estimator == "rm1":
@@ -494,10 +494,24 @@ def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
         rm = subtract_background(rm, pool_background(pool_ids, stats, mu), stats, bg)
     rm = top_terms(rm, cfg.n_terms, stats, cfg.select)
     if not rm:
-        return qm
+        return qm, False
     if cfg.variant == "rm3":
-        return interpolate_with_query_model(rm, qm, lam)
-    return rm
+        return interpolate_with_query_model(rm, qm, lam), True
+    return rm, True
+
+
+def build_model(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
+                pool_ids: Optional[Sequence[str]] = None) -> Dist:
+    """Expanded query model (the plain query model when no feedback applies)."""
+    return _build(query_terms, seed_ids, stats, mu, cfg, pool_ids)[0]
+
+
+def build_model_ex(query_terms, seed_ids, stats, mu: float, cfg: RMConfig,
+                   pool_ids: Optional[Sequence[str]] = None) -> Tuple[Dist, bool]:
+    """(model, applied). applied is False when feedback is switched off or the
+    seed yields nothing (lam = 1, empty seed, no surviving terms): the caller
+    must then score exactly like the base retriever."""
+    return _build(query_terms, seed_ids, stats, mu, cfg, pool_ids)
 
 
 # ----------------------------------------------------------------------------

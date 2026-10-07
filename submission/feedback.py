@@ -13,7 +13,7 @@ Layout
     2. module state    -- filled in by prepare()
     3. shared helpers  -- candidate-pool cleaning, smoothed log-probabilities
     4. Track A         -- unigram query-likelihood reranker
-    5. Tracks B / C    -- relevance-model feedback (RM1 / RM2 / RM3 live in rm.py)
+    5. Tracks B / C    -- relevance-model feedback (RM1 / RM2 / RM3 live in rm_utils.py)
 
 Both retrieval functions return only ids from `candidate_doc_ids`, each at most
 once, best first. relevance_model_feedback() depends only on its arguments: it
@@ -30,7 +30,7 @@ from submission.lm_utils import (
     dirichlet_smoothed_log_prob,
     jelinek_mercer_smoothed_log_prob,
 )
-from submission.rm_utils import RMConfig, build_model, clean_seed, rank_by_cross_entropy
+from submission.rm_utils import RMConfig, build_model_ex, clean_seed
 
 # ---------------------------------------------------------------------------
 # 1. Configuration
@@ -38,10 +38,11 @@ from submission.rm_utils import RMConfig, build_model, clean_seed, rank_by_cross
 # --- Track A: query likelihood ---------------------------------------------
 # Dirichlet mu is derived from the corpus in prepare():  mu = MU_SCALE * avg doc length.
 # choose_smoothing(query) (lm_utils) routes each query to "jm" or "dirichlet".
-MU_SCALE = 4.0
-JM_LAMBDA = 0.3
+MU_SCALE = 4.0       # TODO: set from analysis/tune_ql.py --stage dirichlet
+JM_LAMBDA = 0.5      # TODO: set from analysis/tune_ql.py --stage jm
 
 # --- Tracks B / C: relevance-model feedback --------------------------------
+# Placeholder values -- NOT tuned yet (next step: a sweep over noise levels).
 RM_MU_SCALE = 4.0    # Dirichlet mu of the document models used to ESTIMATE the
                      # relevance model, as a multiple of average doc length
 RM_CONFIG = RMConfig(
@@ -49,7 +50,7 @@ RM_CONFIG = RMConfig(
     rm3_base="rm1",      # estimator RM3 interpolates
     lam=0.5,             # weight on the original query (1 = no feedback)
     n_terms=30,          # expansion terms kept
-    gamma=0.1,           # RM1 document-weight sharpness
+    gamma=1.0,           # RM1 document-weight sharpness
     max_docs=None,       # optional cap on seed docs used
     select="prob",       # truncation criterion
 )
@@ -94,22 +95,31 @@ def _log_prob(method: str, term_count: int, doc_length: int, p_collection: float
     return dirichlet_smoothed_log_prob(term_count, doc_length, p_collection, _MU)
 
 
-def _ql_rerank(query: str, doc_ids: List[str], k: int) -> List[Tuple[str, float]]:
-    """Unigram query-likelihood rerank of `doc_ids` (already a clean pool)."""
-    terms = _TOKENIZER.tokenize(query)
-    if not terms:
-        return []
-    method = choose_smoothing(query)  # a function of the query text only: no global state
+def _query_weights(query: str) -> List[Tuple[str, float]]:
+    """Track A's query model: one unit of weight per query-token occurrence."""
+    return [(t, 1.0) for t in _TOKENIZER.tokenize(query)]
+
+
+def _rank(weights: List[Tuple[str, float]], doc_ids: List[str], k: int, method: str) -> List[Tuple[str, float]]:
+    """THE scorer shared by every track: sum_t weight_t * log P(t | D) under the
+    smoothing `method`. Track A feeds it the raw query weights; Tracks B/C feed it
+    feedback-expanded weights. Same smoothing, same code path, same float order."""
     scored = []
     for d in doc_ids:
         counts = _STATS.doc_term_counts(d)
         dl = _STATS.doc_lengths[d]
-        score = sum(
-            _log_prob(method, counts.get(t, 0), dl, _STATS.collection_prob(t)) for t in terms
-        )
+        score = sum(w * _log_prob(method, counts.get(t, 0), dl, _STATS.collection_prob(t)) for t, w in weights)
         scored.append((d, score))
     scored.sort(key=lambda pair: pair[1], reverse=True)
     return scored[:k]
+
+
+def _ql_rerank(query: str, doc_ids: List[str], k: int) -> List[Tuple[str, float]]:
+    """Unigram query-likelihood rerank of `doc_ids` (already a clean pool)."""
+    weights = _query_weights(query)
+    if not weights:
+        return []
+    return _rank(weights, doc_ids, k, choose_smoothing(query))  # method: a function of the query text only
 
 
 # ---------------------------------------------------------------------------
@@ -133,32 +143,28 @@ def _rm_rerank(
     cfg: RMConfig,
     rm_mu: Optional[float] = None,
 ) -> List[Tuple[str, float]]:
-    """The whole feedback pipeline for one call. `cfg` and `rm_mu` are
-    parameters so a tuning script can sweep them without touching module
-    globals; relevance_model_feedback() passes the configured values.
+    """The whole feedback pipeline for one call. `cfg` and `rm_mu` are parameters
+    so a tuning script can sweep them without touching module globals.
 
-    1. estimate the relevance model from the SEED only (rm.build_model)
-    2. rerank the CANDIDATE POOL by cross-entropy against that model."""
+    1. estimate the expanded query model from the SEED only (rm_utils.build_model_ex)
+    2. score the CANDIDATE POOL with the SAME scorer as Track A, using the expanded
+       weights  m * P_model(w)  (m = number of in-vocabulary query tokens, so the
+       total query mass matches the base retriever's).
+    Whenever feedback does not apply (lam = 1, empty / unusable seed, no surviving
+    terms) the result is exactly score_candidates()'s list and scores."""
     pool = _pool(candidate_ids)
+    if not pool:
+        return []
     # Terms the corpus has never seen carry no information for estimation.
     terms = [t for t in _TOKENIZER.tokenize(query) if _STATS.collection_prob(t) > 0]
-    if not terms or not pool:
-        return []
-
     seed = clean_seed(seed_ids, _STATS)
-    if not seed:
-        return _ql_rerank(query, pool, k)  # nothing to learn from: plain query likelihood
-
-    model = build_model(terms, seed, _STATS, _RM_MU if rm_mu is None else rm_mu, cfg, pool_ids=pool)
-
-    method = choose_smoothing(query)  # same smoothing score_candidates() uses for this query
-
-    def log_prob(doc_id: str, term: str) -> float:
-        counts = _STATS.doc_term_counts(doc_id)
-        return _log_prob(method, counts.get(term, 0), _STATS.doc_lengths[doc_id],
-                         _STATS.collection_prob(term))
-
-    return rank_by_cross_entropy(model, pool, k, log_prob)
+    if terms and seed:
+        model, applied = build_model_ex(terms, seed, _STATS, _RM_MU if rm_mu is None else rm_mu, cfg,
+                                        pool_ids=pool)
+        if applied:
+            m = len(terms)
+            return _rank([(w, m * p) for w, p in model.items()], pool, k, choose_smoothing(query))
+    return _ql_rerank(query, pool, k)
 
 
 def relevance_model_feedback(
