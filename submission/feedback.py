@@ -26,7 +26,7 @@ from submission.corpus_utils import load_corpus
 from submission.lm_utils import (
     CollectionStats,
     Tokenizer,
-    choose_smoothing,
+    choose_smoothing_frac,
     dirichlet_smoothed_log_prob,
     jelinek_mercer_smoothed_log_prob,
 )
@@ -50,7 +50,7 @@ RM_CONFIG = RMConfig(
     rm3_base="rm1",      # estimator RM3 interpolates
     lam=0.5,             # weight on the original query (1 = no feedback)
     n_terms=30,          # expansion terms kept
-    gamma=1.0,           # RM1 document-weight sharpness
+    gamma=0.2,           # RM1 document-weight sharpness
     max_docs=None,       # optional cap on seed docs used
     select="prob",       # truncation criterion
 )
@@ -100,7 +100,7 @@ def _query_weights(query: str) -> List[Tuple[str, float]]:
     return [(t, 1.0) for t in _TOKENIZER.tokenize(query)]
 
 
-def _rank(weights: List[Tuple[str, float]], doc_ids: List[str], k: int, method: str) -> List[Tuple[str, float]]:
+def _rank(weights: List[Tuple[str, float]], doc_ids: List[str], k: int, jm_frac: str) -> List[Tuple[str, float]]:
     """THE scorer shared by every track: sum_t weight_t * log P(t | D) under the
     smoothing `method`. Track A feeds it the raw query weights; Tracks B/C feed it
     feedback-expanded weights. Same smoothing, same code path, same float order."""
@@ -108,7 +108,8 @@ def _rank(weights: List[Tuple[str, float]], doc_ids: List[str], k: int, method: 
     for d in doc_ids:
         counts = _STATS.doc_term_counts(d)
         dl = _STATS.doc_lengths[d]
-        score = sum(w * _log_prob(method, counts.get(t, 0), dl, _STATS.collection_prob(t)) for t, w in weights)
+        score = jm_frac * sum(w * _log_prob("jm", counts.get(t, 0), dl, _STATS.collection_prob(t)) for t, w in weights)
+        score = score + (1-jm_frac) * sum(w * _log_prob("dirichlet", counts.get(t, 0), dl, _STATS.collection_prob(t)) for t, w in weights)
         scored.append((d, score))
     scored.sort(key=lambda pair: pair[1], reverse=True)
     return scored[:k]
@@ -119,7 +120,7 @@ def _ql_rerank(query: str, doc_ids: List[str], k: int) -> List[Tuple[str, float]
     weights = _query_weights(query)
     if not weights:
         return []
-    return _rank(weights, doc_ids, k, choose_smoothing(query))  # method: a function of the query text only
+    return _rank(weights, doc_ids, k, choose_smoothing_frac(query))  # method: a function of the query text only
 
 
 # ---------------------------------------------------------------------------
@@ -163,7 +164,7 @@ def _rm_rerank(
                                         pool_ids=pool)
         if applied:
             m = len(terms)
-            return _rank([(w, m * p) for w, p in model.items()], pool, k, choose_smoothing(query))
+            return _rank([(w, m * p) for w, p in model.items()], pool, k, choose_smoothing_frac(query))
     return _ql_rerank(query, pool, k)
 
 

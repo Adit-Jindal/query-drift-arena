@@ -24,6 +24,7 @@ time you ask, and cached from then on.
 import re
 from collections import Counter
 from typing import Dict, List, Optional
+import math
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOPWORDS = {
@@ -59,7 +60,7 @@ def _raw_tokens(query: str) -> List[str]:
     structure to measure query REGISTER before deciding how to score it."""
     return _TOKEN_RE.findall(query.lower())
 
-def _is_verbose_nl_query(query: str) -> bool:
+def _is_verbose_nl_query(query: str):
     raw = _raw_tokens(query)
     if not raw:
         return False
@@ -67,10 +68,12 @@ def _is_verbose_nl_query(query: str) -> bool:
     # both conditions matter: a long keyword list isn't "verbose" just
     # because it's long; a short fragment isn't "verbose" just because
     # it has one stopword in it.
-    return len(raw) >= MIN_RAW_LENGTH and stopword_frac >= MIN_STOPWORD_FRAC
+    return min(2 * stopword_frac, 1) * (1 - 1/len(raw))
+    # return len(raw) >= MIN_RAW_LENGTH and stopword_frac >= MIN_STOPWORD_FRAC
 
-def choose_smoothing(query: str) -> str:
-    return "jm" if _is_verbose_nl_query(query) else "dirichlet"
+def choose_smoothing_frac(query: str) -> float:
+    return _is_verbose_nl_query(query)
+    # return "jm" if _is_verbose_nl_query(query) else "dirichlet"
 
 
 _STEM_CACHE = {}
@@ -314,7 +317,6 @@ def dirichlet_smoothed_log_prob(term_count: int, doc_length: int, p_collection: 
     query-likelihood score built by summing this over query terms stays a
     finite, comparable float instead of collapsing to -inf on any single
     OOV term."""
-    import math
     numerator = term_count + mu * p_collection
     denominator = doc_length + mu
     if denominator <= 0 or numerator <= 0:
@@ -326,7 +328,6 @@ def jelinek_mercer_smoothed_log_prob(term_count: int, doc_length: int, p_collect
     """log P(term | D) under Jelinek-Mercer smoothing (assignment Section
     3.1): (1 - lam) * c(term, D)/|D| + lam * P(term | C). Same -50.0 floor
     convention as dirichlet_smoothed_log_prob() above, for the same reason."""
-    import math
     doc_ml = term_count / doc_length if doc_length > 0 else 0.0
     prob = (1 - lam) * doc_ml + lam * p_collection
     if prob <= 0:

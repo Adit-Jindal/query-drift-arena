@@ -280,7 +280,7 @@ def estimate_rm2(query_terms, seed_ids, stats, mu, max_docs=None) -> Dist:
         for i in range(m):
             # sum_D P(q_i | D) P(D | w),  with P(D_j | w) = pw[j] / tot
             s = sum(pq[j][i] * pw[j] for j in range(n)) / tot
-            if s <= 0:
+            if s <= 0:  
                 ok = False
                 break
             lp += math.log(s)
