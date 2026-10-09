@@ -68,7 +68,7 @@ def _is_verbose_nl_query(query: str):
     # both conditions matter: a long keyword list isn't "verbose" just
     # because it's long; a short fragment isn't "verbose" just because
     # it has one stopword in it.
-    return min(2 * stopword_frac, 1) * (1 - 1/len(raw))
+    return min(1.5 * stopword_frac, 1) * (1 - 1/len(raw))
     # return len(raw) >= MIN_RAW_LENGTH and stopword_frac >= MIN_STOPWORD_FRAC
 
 def choose_smoothing_frac(query: str) -> float:
