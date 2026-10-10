@@ -47,11 +47,12 @@ RM_MU_SCALE = 4.0    # Dirichlet mu of the document models used to ESTIMATE the
                      # relevance model, as a multiple of average doc length
 RM_CONFIG = RMConfig(
     variant="rm3",       # "rm1" | "rm2" | "rm3"
-    rm3_base="rm1",      # estimator RM3 interpolates
+    rm3_base="rm2",      # estimator RM3 interpolates
     lam=0.5,             # weight on the original query (1 = no feedback)
     n_terms=30,          # expansion terms kept
     gamma=0.2,           # RM1 document-weight sharpness
     max_docs=None,       # optional cap on seed docs used
+    window=None,         # rerank only the base scorer's top-`window` docs (None = whole pool)
     select="prob",       # truncation criterion
 )
 
@@ -136,6 +137,27 @@ def score_candidates(query: str, candidate_doc_ids: List[str], k: int = 10) -> L
 # ---------------------------------------------------------------------------
 # 5. Tracks B / C
 # ---------------------------------------------------------------------------
+def _make_rank_fn(pool: List[str], jm_frac: float):
+    """model -> top-10 pool doc ids by the shared scorer, with per-call caching of
+    log P(t | D) (used for the leave-one-out stability signal)."""
+    lp = {}
+ 
+    def rank(model, k: int = 10) -> List[str]:
+        scored = []
+        for d in pool:
+            counts, dl, s = _STATS.doc_term_counts(d), _STATS.doc_lengths[d], 0.0
+            for t, p in model.items():
+                v = lp.get((d, t))
+                if v is None:
+                    v = lp[(d, t)] = jm_frac * _log_prob("jm", counts.get(t, 0), dl, _STATS.collection_prob(t)) + (1-jm_frac) * _log_prob("dirichlet", counts.get(t, 0), dl, _STATS.collection_prob(t))
+                s += p * v
+            scored.append((s, d))
+        scored.sort(key=lambda x: -x[0])
+        return [d for _, d in scored[:k]]
+ 
+    return rank
+ 
+ 
 def _rm_rerank(
     query: str,
     seed_ids: List[str],
@@ -146,7 +168,7 @@ def _rm_rerank(
 ) -> List[Tuple[str, float]]:
     """The whole feedback pipeline for one call. `cfg` and `rm_mu` are parameters
     so a tuning script can sweep them without touching module globals.
-
+ 
     1. estimate the expanded query model from the SEED only (rm_utils.build_model_ex)
     2. score the CANDIDATE POOL with the SAME scorer as Track A, using the expanded
        weights  m * P_model(w)  (m = number of in-vocabulary query tokens, so the
@@ -160,14 +182,18 @@ def _rm_rerank(
     terms = [t for t in _TOKENIZER.tokenize(query) if _STATS.collection_prob(t) > 0]
     seed = clean_seed(seed_ids, _STATS)
     if terms and seed:
+        rank_fn = _make_rank_fn(pool, choose_smoothing_frac(query)) if (cfg.adaptive and cfg.w_loo > 0) else None
         model, applied = build_model_ex(terms, seed, _STATS, _RM_MU if rm_mu is None else rm_mu, cfg,
-                                        pool_ids=pool)
+                                        pool_ids=pool, rank_fn=rank_fn)
         if applied:
             m = len(terms)
-            return _rank([(w, m * p) for w, p in model.items()], pool, k, choose_smoothing_frac(query))
+            cand = pool
+            if cfg.window and k <= cfg.window < len(pool):  # feedback reorders only the base scorer's top-`window`
+                cand = [d for d, _ in _ql_rerank(query, pool, cfg.window)]
+            return _rank([(w, m * p) for w, p in model.items()], cand, k, choose_smoothing_frac(query))
     return _ql_rerank(query, pool, k)
-
-
+ 
+ 
 def relevance_model_feedback(
     query: str,
     pseudo_relevant_doc_ids: List[str],
@@ -180,3 +206,4 @@ def relevance_model_feedback(
     pool). Returns up to k (doc_id, score) pairs, best first."""
     _require_ready("relevance_model_feedback")
     return _rm_rerank(query, pseudo_relevant_doc_ids, candidate_doc_ids, k, RM_CONFIG)
+ 
