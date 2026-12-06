@@ -1,17 +1,85 @@
-# Assignment 2: Query Drift Arena
+# Query Drift Arena
 
-Rerank a provided top-K candidate list with your own unigram language
-model, then build an RM1/RM2/RM3 relevance-feedback layer on top of it —
-and survive the harness quietly feeding that feedback function a
-noise-contaminated pseudo-relevant seed. See the assignment spec
-(`assignment2_query_drift_arena.docx`/`.pdf` in the course materials) for
-the full writeup; this README is quickstart + repo map only.
+A query reranking system exploring **language-model-based retrieval, pseudo-relevance feedback, and robustness to query drift**.
 
-## Quickstart
+The system reranks an existing candidate set using unigram query-likelihood models, then applies relevance feedback to refine the query representation. It implements the RM1, RM2, and RM3 relevance-model approaches, with additional mechanisms for controlling how much the system trusts potentially noisy feedback documents.
+
+## Overview
+
+Relevance feedback can improve retrieval by expanding a query with terms drawn from documents believed to be relevant. However, when those documents contain off-topic material, the expanded query can drift away from the user's original intent.
+
+This project investigates that trade-off by separating two parts of the retrieval process:
+
+- **Candidate ranking:** rerank a supplied pool of documents using a unigram query-likelihood model.
+- **Relevance feedback:** estimate a relevance model from a separate set of pseudo-relevant documents, then use it to rerank the candidate pool.
+
+The feedback documents and the documents being ranked are deliberately treated as separate inputs. This makes it possible to evaluate how different feedback sets — including noisy ones — affect the final ranking.
+
+## Retrieval methods
+
+### Query-likelihood ranking
+
+The base reranker scores candidate documents using a unigram language model:
+
+- Query likelihood with collection-based smoothing
+- Jelinek–Mercer and Dirichlet smoothing
+- Query-dependent interpolation between smoothing methods
+
+### Relevance-model feedback
+
+The feedback layer estimates a distribution over terms from pseudo-relevant documents and uses it to construct an expanded query model.
+
+Implemented approaches include:
+
+- **RM1:** estimate a relevance model by combining document language models, weighted by their likelihood under the original query.
+- **RM2:** estimate a relevance model using a uniform prior over the feedback documents.
+- **RM3:** interpolate the relevance model with the original query model to limit excessive query expansion.
+
+### Query-drift control
+
+The implementation also explores ways to make feedback more robust when the pseudo-relevant set is unreliable:
+
+- Adaptive feedback weighting based on seed-set coherence
+- Feedback-term selection and support-based filtering
+- Background-model subtraction to suppress terms common in the candidate pool
+- Optional diagnostics based on model divergence and leave-one-out ranking stability
+
+These mechanisms provide ways to regulate feedback strength rather than assuming that every pseudo-relevant document is trustworthy.
+
+## Implementation
+
+The retrieval pipeline is implemented in Python, with the main components separated by responsibility:
+
+| Component | Responsibility |
+|---|---|
+| `submission/feedback.py` | Main retrieval entry points and ranking pipeline |
+| `submission/lm_utils.py` | Tokenization, collection statistics, and smoothed language models |
+| `submission/rm_utils.py` | Relevance-model estimation, feedback weighting, and query expansion |
+| `harness/` | Evaluation pipeline, ranking metrics, and noise-injection utilities |
+| `tests/` | Interface and correctness tests |
+| `docs/` | Method references and implementation notes |
+
+The corpus is processed once to build collection-level statistics. Document term counts are computed lazily and cached as documents are encountered.
+
+At query time, ranking is restricted to the supplied candidate pool rather than scanning the full corpus.
+
+## Running locally
+
+Install the dependencies:
 
 ```bash
 pip install -r requirements.txt
+```
+
+Run the test suite:
+
+```bash
 pytest tests/ -v
+```
+
+Run the end-to-end evaluation on the included toy dataset:
+
+```bash
 python -m harness.run_harness \
   --corpus data/toy/corpus.jsonl \
   --queries data/toy/queries_dev.tsv \
@@ -21,66 +89,24 @@ python -m harness.run_harness \
   --report-out runs/dev_report.json
 ```
 
-Or just run `bash scripts/smoke_test.sh`, which does all three.
+Alternatively:
 
-## What you edit
-
-Only `submission/feedback.py` (and, optionally,
-`submission/adversarial_set.json` for the bonus track — see
-`docs/GRADING.md`). Everything under `harness/` is read-only reference
-code shared by every submission; it is what actually scores you, so
-reading it (especially `harness/leaderboard.py` and
-`harness/noise_injection.py`) is worth your time.
-
-## Repo map
-gti remote 
-```
-submission/
-  feedback.py          <- YOUR CODE GOES HERE (the required entrypoint)
-  lm_utils.py           tokenizer + smoothing helpers (optional convenience)
-  corpus_utils.py        corpus loading helper (optional convenience)
-  adversarial_set.json  <- optional, bonus track (see docs/GRADING.md)
-
-harness/
-  run_harness.py         runs your submission end-to-end, prints a local sanity report
-  leaderboard.py          Track A/B/C + bonus percentile scoring (read this)
-  noise_injection.py       PUBLIC practice noise recipe (NOT the grading recipe)
-  candidates_io.py          reads the provided top-K candidate list
-  metrics.py               nDCG@10 / MAP@10 / MRR / P@k, TREC-eval-compatible
-  trec_io.py                corpus/queries/qrels/run file I/O
-
-docs/
-  SUBMISSION_INTERFACE.md   exact function signatures + conformance rules
-  GRADING.md                 what's public vs. undisclosed, wall-clock budget
-  RELEVANCE_FEEDBACK_PRIMER.md   compact RM1/RM2/RM3 formula reference
-
-data/toy/       20-doc hand-built set + provided candidates for fast local iteration (see data/README.md)
-scripts/        download_full_corpus.py, smoke_test.sh
-tests/          the exact tests CI runs on every push
+```bash
+bash scripts/smoke_test.sh
 ```
 
-## Differences from Assignment 1, at a glance
+The included toy collection is intended for local testing and debugging. The repository also includes a script for downloading the larger evaluation corpus; its candidate-set data is distributed separately.
 
-- **You never build an index or rank the whole corpus.** Every retrieval
-  call is scoped to a PROVIDED candidate pool (`candidate_doc_ids`,
-  typically ~100 documents from an undisclosed reference retriever — see
-  `docs/GRADING.md`) — not `data/toy/corpus.jsonl` or `data/full/corpus.jsonl`
-  at large. `prepare()` still reads the whole corpus once for cheap,
-  one-time collection-wide statistics; nothing after that is O(corpus)
-  per query. This is deliberate: Assignment 1 already covered
-  "efficiently rank a whole corpus" — this assignment is about the
-  language model and the relevance-feedback layer, not indexing.
-- No Docker image, no build/load process split — `prepare()` and both
-  retrieval functions run in-process, called directly by
-  `run_harness.py`. See `docs/SUBMISSION_INTERFACE.md`.
-- Two required retrieval functions instead of one (`score_candidates()`
-  and `relevance_model_feedback()`), scored on three tracks instead of a
-  single accuracy metric plus efficiency/size modifiers — see the
-  assignment spec, Section 7.
-- A public, unit-tested "practice" noise-injection recipe you can sweep
-  locally (`harness/noise_injection.py`) — the real grading recipe is
-  undisclosed, same secrecy principle as Assignment 1's held-out topics.
-- An optional bonus track (`submission/adversarial_set.json`) that is
-  genuinely head-to-head against the rest of the class, not just a shared
-  leaderboard climb.
-- The scoreboard is live at 'http://asterix.cse.iitd.ac.in:8080' to be entered into with the passcode LTow8vfD.
+## Evaluation
+
+The evaluation harness measures both ranking quality and robustness to noisy feedback. It includes standard information-retrieval metrics such as nDCG@10, MAP@10, MRR, and precision at different cutoffs.
+
+The noise-injection utilities make it possible to study how feedback quality changes as pseudo-relevant sets become contaminated with off-topic documents.
+
+The central question is not simply whether relevance feedback improves a clean ranking, but **how much of that improvement survives when the feedback signal is imperfect**.
+
+## References
+
+- Victor Lavrenko and W. Bruce Croft, *Relevance Based Language Models*, SIGIR 2001.
+- Chengxiang Zhai and John Lafferty, *A Study of Smoothing Methods for Language Models Applied to Ad Hoc Information Retrieval*, SIGIR 2001.
+- Mandar Mitra, Amit Singhal, and Chris Buckley, *Improving Automatic Query Expansion*, SIGIR 1998.
